@@ -143,8 +143,8 @@ final class AirMouse {
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.timeoutInterval = 4
-        req.httpBody = try? JSONSerialization.data(withJSONObject:
-            ["act": "move", "dx": dx, "dy": dy, "target": target])
+        let payload: [String: Any] = ["act": "move", "dx": dx, "dy": dy, "target": target]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
         URLSession.shared.dataTask(with: req) { _, _, _ in }.resume()
     }
 
