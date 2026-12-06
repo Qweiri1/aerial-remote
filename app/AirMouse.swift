@@ -8,8 +8,16 @@ import CoreMotion
 /// 自己 POST 给服务端；网页只负责开关和参数（灵敏度 / 电视还是电脑）。
 ///
 /// 算法：从姿态旋转矩阵取出「手机指向」，相邻两帧的水平转角与俯仰角之差 × 灵敏度
-/// = 像素位移。用转角的差而不是陀螺仪角速度，方向天然正确（往右指＝往右走），
-/// 而且不管手机是立着拿还是平着拿，指向都是同一个方向，手感连续。
+/// = 像素位移。用转角的差而不是陀螺仪角速度，方向不用管手机怎么拿都能算。
+///
+/// 方向（实测校准，别照公式推）：
+///   · 左右两支的 yaw 完全一致，整体取反；
+///   · 上下两支的 vz 符号天生相反：平放时手往下压，手机顶部翘起来（pitch 变大），
+///     指向反而朝上；立着拿时指向就是手的方向。所以平放取反、立着不动。
+///
+/// 电视模式不发「挪光标」：MuMu 里的高亮框是应用自己画的焦点，系统光标动不了它，
+/// 只有方向键能推。所以电视模式增益调小（700px/rad ≈ 5° 一格），位移交给服务端
+/// 攒步进、发 DPAD；电脑模式才是 2400px/rad 的真鼠标。
 final class AirMouse {
 
     private let manager = CMMotionManager()
@@ -27,8 +35,9 @@ final class AirMouse {
     private var accY: Double = 0
     private var lastFlush = Date()
 
-    /// 每弧度多少像素（灵敏度 1.0 时）
-    private let K = 2400.0
+    /// 每弧度多少像素（灵敏度 1.0 时）。电视模式服务端按 60px 一步发方向键，
+    /// 这里给 700 ≈ 转 5° 走一格，晃起来一格一格很稳；电脑模式要像素精度。
+    private var gain: Double { target == "tv" ? 700.0 : 2400.0 }
 
     func setServerBase(_ s: String) {
         base = s.hasSuffix("/") ? s : s + "/"
@@ -113,8 +122,8 @@ final class AirMouse {
         if abs(dYaw) > 0.35 || abs(dPitch) > 0.35 { lock.unlock(); return }
         if abs(dYaw) < 0.0008 && abs(dPitch) < 0.0008 { lock.unlock(); return }
 
-        accX += dYaw * K * sens
-        accY -= dPitch * K * sens
+        accX -= dYaw * gain * sens
+        accY += (upright ? -1.0 : 1.0) * dPitch * gain * sens
 
         var sx = 0, sy = 0
         if Date().timeIntervalSince(lastFlush) >= 0.04 {   // 25Hz 一包，够顺
