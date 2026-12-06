@@ -15,9 +15,8 @@ import CoreMotion
 ///   · 上下两支的 vz 符号天生相反：平放时手往下压，手机顶部翘起来（pitch 变大），
 ///     指向反而朝上；立着拿时指向就是手的方向。所以平放取反、立着不动。
 ///
-/// 电视模式不发「挪光标」：MuMu 里的高亮框是应用自己画的焦点，系统光标动不了它，
-/// 只有方向键能推。所以电视模式增益调小（700px/rad ≈ 5° 一格），位移交给服务端
-/// 攒步进、发 DPAD；电脑模式才是 2400px/rad 的真鼠标。
+/// 电视模式也是真光标（挪进 MuMu 客户区，MuMu 自己画一个小圆点），所以两种模式
+/// 同一套增益、同一套方向修正；点按/双击由网页端发。
 final class AirMouse {
 
     private let manager = CMMotionManager()
@@ -26,8 +25,6 @@ final class AirMouse {
 
     private var running = false
     private var target = "tv"
-    /// 目标是不是电视（Bool 读写在两条线程间是安全的；String 会被拷贝，别在线程间传）
-    private var isTV = true
     private var sens: Double = 1.0
     private var base = ""
 
@@ -37,9 +34,8 @@ final class AirMouse {
     private var accY: Double = 0
     private var lastFlush = Date()
 
-    /// 每弧度多少像素（灵敏度 1.0 时）。电视模式服务端按 60px 一步发方向键，
-    /// 这里给 700 ≈ 转 5° 走一格，晃起来一格一格很稳；电脑模式要像素精度。
-    private var gain: Double { isTV ? 700.0 : 2400.0 }
+    /// 每弧度多少像素。电视和电脑都是真光标，同一套增益，不用再分模式。
+    private let gain = 2400.0
 
     func setServerBase(_ s: String) {
         base = s.hasSuffix("/") ? s : s + "/"
@@ -49,13 +45,13 @@ final class AirMouse {
         guard let d = body as? [String: Any], let cmd = d["cmd"] as? String else { return }
         switch cmd {
         case "start":
-            if let t = d["target"] as? String { target = t; isTV = (t == "tv") }
+            if let t = d["target"] as? String { target = t }
             if let n = d["sens"] as? NSNumber { sens = max(0.2, min(3.2, n.doubleValue)) }
             start()
         case "stop":
             stop()
         case "opt":
-            if let t = d["target"] as? String { target = t; isTV = (t == "tv") }
+            if let t = d["target"] as? String { target = t }
             if let n = d["sens"] as? NSNumber { sens = max(0.2, min(3.2, n.doubleValue)) }
         case "calib":
             lock.lock(); lastYaw = nil; lastPitch = nil; lock.unlock()
@@ -122,14 +118,13 @@ final class AirMouse {
         if (vx * vx + vy * vy).squareRoot() < 0.17 { lock.unlock(); return }
         // 单帧超过 20°：传感器毛刺或参考系切换，认了但不移动
         if abs(dYaw) > 0.35 || abs(dPitch) > 0.35 { lock.unlock(); return }
-        // 手抖死区：电视模式一格是一整块，死区放宽，手机放着不动时高亮不会自己爬
-        let dz = isTV ? 0.0025 : 0.0008
+        let dz = 0.0008                       // 手抖死区
         let mYaw = abs(dYaw) < dz ? 0.0 : dYaw
         let mPitch = abs(dPitch) < dz ? 0.0 : dPitch
         if mYaw == 0 && mPitch == 0 { lock.unlock(); return }
 
-        accX -= mYaw * gain * sens
-        accY += (upright ? -1.0 : 1.0) * mPitch * gain * sens
+        accX -= mYaw * gain * sens            // 左右整体取反
+        accY += (upright ? -1.0 : 1.0) * mPitch * gain * sens   // 上下：平放取反
 
         var sx = 0, sy = 0
         if Date().timeIntervalSince(lastFlush) >= 0.04 {   // 25Hz 一包，够顺
