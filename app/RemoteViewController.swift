@@ -51,6 +51,10 @@ final class RemoteViewController: UIViewController, UITextFieldDelegate {
     private var volSyncWork: DispatchWorkItem?
     private var appActive = true
 
+    // MARK: - 空中鼠标
+    // 姿态 → 光标位移放在原生（WKWebView 的 deviceorientation 不可靠），见 AirMouse.swift
+    private let airMouse = AirMouse()
+
     // MARK: - 触感
     // 网页里的 navigator.vibrate 在 WKWebView 里不存在（iOS 从来没实现过 Vibration API），
     // 所以页面把「该震了」这件事通过 messageHandlers.haptic 丢给这里，由原生真的震。
@@ -79,6 +83,7 @@ final class RemoteViewController: UIViewController, UITextFieldDelegate {
         setupBar()
         setupErrorBox()
         prepareHaptics()
+        airMouse.setServerBase(serverBase)
 
         let nc = NotificationCenter.default
         nc.addObserver(self, selector: #selector(keyboardWillChange(_:)),
@@ -99,6 +104,8 @@ final class RemoteViewController: UIViewController, UITextFieldDelegate {
         // 消息处理器是被 userContentController 强引用的，不解绑会和自己形成循环
         webView?.configuration.userContentController
             .removeScriptMessageHandler(forName: "haptic")
+        webView?.configuration.userContentController
+            .removeScriptMessageHandler(forName: "motion")
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -266,9 +273,10 @@ final class RemoteViewController: UIViewController, UITextFieldDelegate {
         conf.allowsPictureInPictureMediaPlayback = true
         conf.mediaTypesRequiringUserActionForPlayback = []
 
-        // 网页 → 原生：haptic 通道
+        // 网页 → 原生：haptic 通道；motion 通道（空中鼠标的姿态）
         let ucc = WKUserContentController()
         ucc.add(self, name: "haptic")
+        ucc.add(self, name: "motion")
         conf.userContentController = ucc
 
         let wv = WKWebView(frame: .zero, configuration: conf)
@@ -542,6 +550,10 @@ final class RemoteViewController: UIViewController, UITextFieldDelegate {
 extension RemoteViewController: WKScriptMessageHandler {
     func userContentController(_ userContentController: WKUserContentController,
                                didReceive message: WKScriptMessage) {
+        if message.name == "motion" {
+            airMouse.handle(message.body)
+            return
+        }
         guard message.name == "haptic" else { return }
         fireHaptic((message.body as? String) ?? "light")
     }
