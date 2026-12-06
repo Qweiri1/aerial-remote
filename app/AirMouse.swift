@@ -15,8 +15,8 @@ import CoreMotion
 ///   · 上下两支的 vz 符号天生相反：平放时手往下压，手机顶部翘起来（pitch 变大），
 ///     指向反而朝上；立着拿时指向就是手的方向。所以平放取反、立着不动。
 ///
-/// 电视模式也是真光标（挪进 MuMu 客户区，MuMu 自己画一个小圆点），所以两种模式
-/// 同一套增益、同一套方向修正；点按/双击由网页端发。
+/// 目标只有电脑桌面：电视那边的空鼠已经砍掉（应用自己画的焦点层套系统光标点不准）。
+/// 点按/双击由网页端发。
 final class AirMouse {
 
     private let manager = CMMotionManager()
@@ -24,7 +24,6 @@ final class AirMouse {
     private let lock = NSLock()
 
     private var running = false
-    private var target = "tv"
     private var sens: Double = 1.0
     private var base = ""
 
@@ -34,7 +33,7 @@ final class AirMouse {
     private var accY: Double = 0
     private var lastFlush = Date()
 
-    /// 每弧度多少像素。电视和电脑都是真光标，同一套增益，不用再分模式。
+    /// 每弧度多少像素（体感移光标用，和触控板的滑动灵敏度是两套）。
     private let gain = 2400.0
 
     func setServerBase(_ s: String) {
@@ -45,13 +44,11 @@ final class AirMouse {
         guard let d = body as? [String: Any], let cmd = d["cmd"] as? String else { return }
         switch cmd {
         case "start":
-            if let t = d["target"] as? String { target = t }
             if let n = d["sens"] as? NSNumber { sens = max(0.2, min(3.2, n.doubleValue)) }
             start()
         case "stop":
             stop()
         case "opt":
-            if let t = d["target"] as? String { target = t }
             if let n = d["sens"] as? NSNumber { sens = max(0.2, min(3.2, n.doubleValue)) }
         case "calib":
             lock.lock(); lastYaw = nil; lastPitch = nil; lock.unlock()
@@ -132,28 +129,26 @@ final class AirMouse {
             accX -= Double(sx); accY -= Double(sy)
             lastFlush = Date()
         }
-        let tgt = target
         lock.unlock()
 
-        if sx != 0 || sy != 0 { post(dx: sx, dy: sy, target: tgt) }
+        if sx != 0 || sy != 0 { post(dx: sx, dy: sy) }
     }
 
     private func flush() {
         lock.lock()
         let sx = Int(accX.rounded()), sy = Int(accY.rounded())
         accX -= Double(sx); accY -= Double(sy)
-        let tgt = target
         lock.unlock()
-        if sx != 0 || sy != 0 { post(dx: sx, dy: sy, target: tgt) }
+        if sx != 0 || sy != 0 { post(dx: sx, dy: sy) }
     }
 
-    private func post(dx: Int, dy: Int, target: String) {
+    private func post(dx: Int, dy: Int) {
         guard let url = URL(string: base + "api/mouse") else { return }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.timeoutInterval = 4
-        let payload: [String: Any] = ["act": "move", "dx": dx, "dy": dy, "target": target]
+        let payload: [String: Any] = ["act": "move", "dx": dx, "dy": dy, "target": "pc"]
         req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
         URLSession.shared.dataTask(with: req) { _, _, _ in }.resume()
     }
