@@ -40,7 +40,7 @@ targets:
       path: app/Info.plist
       properties:
         CFBundleDisplayName: 遥控器
-        CFBundleShortVersionString: "1.1"
+        CFBundleShortVersionString: "1.2"
         CFBundleVersion: "3"
         UILaunchScreen: {}
         UIRequiresFullScreen: true
@@ -81,7 +81,7 @@ targets:
       path: app_widget/Info.plist
       properties:
         CFBundleDisplayName: 遥控器
-        CFBundleShortVersionString: "1.1"
+        CFBundleShortVersionString: "1.2"
         CFBundleVersion: "3"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
