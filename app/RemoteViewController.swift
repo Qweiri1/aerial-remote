@@ -95,8 +95,8 @@ final class RemoteViewController: UIViewController, UITextFieldDelegate {
             return s
         }
         for raw in [UserDefaults.standard.string(forKey: Self.serverKey) ?? "",
-                    UserDefaults.standard.stringArray(forKey: Self.listKey) ?? [],
-                    Self.defaultServer].joined() {
+                    Self.defaultServer]
+                   + (UserDefaults.standard.stringArray(forKey: Self.listKey) ?? []) {
             let s = norm(raw)
             if !s.isEmpty && !seen.contains(s) { seen.insert(s); out.append(s) }
         }
