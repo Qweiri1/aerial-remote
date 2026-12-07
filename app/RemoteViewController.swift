@@ -15,6 +15,7 @@ import MediaPlayer
 final class RemoteViewController: UIViewController, UITextFieldDelegate {
 
     private static let serverKey = "aerial.server"
+    private static let listKey = "aerial.serverList"      // 历史可用地址，新地址插最前
     private static let defaultServer = "http://aerial.local:8899/"
 
     private var webView: WKWebView!
@@ -76,6 +77,47 @@ final class RemoteViewController: UIViewController, UITextFieldDelegate {
         return s
     }
 
+    // MARK: - 多地址轮询
+    // 校园网挡 mDNS 时 aerial.local 解析不了，但 IP 直连是通的；家里反过来可能 IP 会变。
+    // 所以把「用户设置的主地址 + 历史用过的地址 + 默认地址」排成一个候选表：
+    // 当前那个连不上就自动换下一个试（每 4 秒一跳），哪个真的打开了就把哪个记到历史最前。
+    // 学校填过一次 IP、家里也连过一次之后，两地来回就完全不用手动切了。
+    private var failIdx = 0
+
+    private var candidates: [String] {
+        var out: [String] = []
+        var seen = Set<String>()
+        func norm(_ raw: String) -> String {
+            var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if s.isEmpty { return "" }
+            if !s.lowercased().hasPrefix("http") { s = "http://" + s }
+            if !s.hasSuffix("/") { s += "/" }
+            return s
+        }
+        for raw in [UserDefaults.standard.string(forKey: Self.serverKey) ?? "",
+                    UserDefaults.standard.stringArray(forKey: Self.listKey) ?? [],
+                    Self.defaultServer].joined() {
+            let s = norm(raw)
+            if !s.isEmpty && !seen.contains(s) { seen.insert(s); out.append(s) }
+        }
+        return out.isEmpty ? [Self.defaultServer] : out
+    }
+
+    /// 当前正在尝试的地址
+    private var activeBase: String {
+        let cs = candidates
+        return cs[min(failIdx, cs.count - 1)]
+    }
+
+    /// 加载成功后把这个地址记进历史（最前、去重、最多 5 个），下次优先试它
+    private func rememberGood(_ base: String) {
+        var list = (UserDefaults.standard.stringArray(forKey: Self.listKey) ?? [])
+            .filter { $0 != base }
+        list.insert(base, at: 0)
+        if list.count > 5 { list = Array(list.prefix(5)) }
+        UserDefaults.standard.set(list, forKey: Self.listKey)
+    }
+
     // MARK: - 生命周期
 
     override func viewDidLoad() {
@@ -85,7 +127,7 @@ final class RemoteViewController: UIViewController, UITextFieldDelegate {
         setupBar()
         setupErrorBox()
         prepareHaptics()
-        airMouse.setServerBase(serverBase)
+        airMouse.setServerBase(activeBase)
 
         let nc = NotificationCenter.default
         nc.addObserver(self, selector: #selector(keyboardWillChange(_:)),
@@ -233,7 +275,7 @@ final class RemoteViewController: UIViewController, UITextFieldDelegate {
     }
 
     private func sendTVVolume(_ v: Int, verify: Bool) {
-        guard let url = URL(string: serverBase + "api/volume") else { return }
+        guard let url = URL(string: activeBase + "api/volume") else { return }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -254,7 +296,7 @@ final class RemoteViewController: UIViewController, UITextFieldDelegate {
     }
 
     private func refreshTVVolume() {
-        guard let url = URL(string: serverBase + "api/volume") else { return }
+        guard let url = URL(string: activeBase + "api/volume") else { return }
         URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
             guard let self = self, let data = data,
                   let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
@@ -403,9 +445,10 @@ final class RemoteViewController: UIViewController, UITextFieldDelegate {
     // MARK: - 加载
 
     private func load() {
-        guard let url = URL(string: serverBase + "?native=1") else { return }
+        guard let url = URL(string: activeBase + "?native=1") else { return }
         // 注意：这里不隐藏 errorBox —— 自动重试期间要让它一直挂着，
         // 只有真正加载成功（didFinish）才收起来，否则用户会以为卡死又黑了
+        airMouse.setServerBase(activeBase)
         var req = URLRequest(url: url)
         req.cachePolicy = .reloadIgnoringLocalCacheData
         webView.load(req)
@@ -466,7 +509,7 @@ final class RemoteViewController: UIViewController, UITextFieldDelegate {
     }
 
     private func poll() {
-        guard let url = URL(string: serverBase + "api/ime") else { return }
+        guard let url = URL(string: activeBase + "api/ime") else { return }
         var req = URLRequest(url: url)
         req.timeoutInterval = 4
         req.cachePolicy = .reloadIgnoringLocalCacheData
@@ -490,7 +533,7 @@ final class RemoteViewController: UIViewController, UITextFieldDelegate {
     }
 
     private func post(text: String, enter: Bool) {
-        guard let url = URL(string: serverBase + "api/text") else { return }
+        guard let url = URL(string: activeBase + "api/text") else { return }
         let payload: [String: Any] = ["text": text, "enter": enter, "replace": true]
         guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return }
         var req = URLRequest(url: url)
@@ -542,6 +585,7 @@ final class RemoteViewController: UIViewController, UITextFieldDelegate {
         alert.addAction(UIAlertAction(title: "保存", style: .default) { _ in
             let v = alert.textFields?.first?.text ?? ""
             UserDefaults.standard.set(v, forKey: Self.serverKey)
+            self.failIdx = 0                     // 从新主地址开始轮
             self.load()
             self.startPolling()
         })
@@ -569,16 +613,26 @@ extension RemoteViewController: WKNavigationDelegate {
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         errorBox.isHidden = true
         prepareHaptics()
+        // 这一跳真的打开了 → 记进历史最前，下次启动优先试它（校园网挡 mDNS 时 IP 直连就靠这个）
+        rememberGood(activeBase)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        showError("连不上 \(serverBase)\n电脑服务没开 / 防火墙没放行 / 手机和电脑不在同一网络。\n每 4 秒自动重试，电脑那边弄好后不用动手机。")
+        rotateCandidate()
+        showError("连不上 \(activeBase)\n正在轮换历史地址，每 4 秒换一个试，电脑那边弄好后不用动手机。\n候选：\(candidates.joined(separator: "  "))")
         scheduleRetry()
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        showError("页面加载失败：\(error.localizedDescription)\n每 4 秒自动重试。")
+        rotateCandidate()
+        showError("页面加载失败：\(error.localizedDescription)\n正在轮换历史地址，每 4 秒换一个试。")
         scheduleRetry()
+    }
+
+    /// 当前候选失败 → 下次换下一个试
+    private func rotateCandidate() {
+        let n = candidates.count
+        failIdx = n > 0 ? (failIdx + 1) % n : 0
     }
 
     /// 换网络后 mDNS 要 15 秒内重新广播，服务也要起来 —— 失败别只挂一个死提示
