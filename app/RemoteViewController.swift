@@ -29,6 +29,8 @@ final class RemoteViewController: UIViewController, UITextFieldDelegate {
     private var debounce: Timer?
 
     private var errorBox: UIStackView!
+    /// 加载失败后的自动重试定时器：换网后 mDNS 广播要等几秒，别让用户干等黑屏
+    private var retryTimer: Timer?
     private var errorLabel: UILabel!
 
     // MARK: - 手机音量键 → 电视音量
@@ -96,6 +98,7 @@ final class RemoteViewController: UIViewController, UITextFieldDelegate {
     }
 
     deinit {
+        retryTimer?.invalidate()
         pollTimer?.invalidate()
         if volKvoStarted {
             AVAudioSession.sharedInstance().removeObserver(
@@ -401,7 +404,8 @@ final class RemoteViewController: UIViewController, UITextFieldDelegate {
 
     private func load() {
         guard let url = URL(string: serverBase + "?native=1") else { return }
-        errorBox.isHidden = true
+        // 注意：这里不隐藏 errorBox —— 自动重试期间要让它一直挂着，
+        // 只有真正加载成功（didFinish）才收起来，否则用户会以为卡死又黑了
         var req = URLRequest(url: url)
         req.cachePolicy = .reloadIgnoringLocalCacheData
         webView.load(req)
@@ -568,11 +572,22 @@ extension RemoteViewController: WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        showError("连不上 \(serverBase)\n检查电视/电脑是否开着，手机和电脑是否同一 Wi-Fi。")
+        showError("连不上 \(serverBase)\n电脑服务没开 / 防火墙没放行 / 手机和电脑不在同一网络。\n每 4 秒自动重试，电脑那边弄好后不用动手机。")
+        scheduleRetry()
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        showError("页面加载失败：\(error.localizedDescription)")
+        showError("页面加载失败：\(error.localizedDescription)\n每 4 秒自动重试。")
+        scheduleRetry()
+    }
+
+    /// 换网络后 mDNS 要 15 秒内重新广播，服务也要起来 —— 失败别只挂一个死提示
+    private func scheduleRetry() {
+        retryTimer?.invalidate()
+        retryTimer = Timer.scheduledTimer(withTimeInterval: 4, repeats: false) { [weak self] _ in
+            guard let self = self, self.view.window != nil else { return }   // 页面已关就别再轮
+            self.load()
+        }
     }
 
     private func showError(_ text: String) {
