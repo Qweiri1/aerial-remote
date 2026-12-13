@@ -34,25 +34,13 @@ final class RemoteViewController: UIViewController, UITextFieldDelegate {
     private var retryTimer: Timer?
     private var errorLabel: UILabel!
 
-    // MARK: - 手机音量键 → 电视音量
-    // 原理：iOS 的音量键不产生任何事件，只会改当前音频会话的音量。
-    // 所以把会话设成 .playback 并挂一个静音循环播放器占住会话，
-    // KVO 监听 outputVolume 的变化来“听出”按键方向，然后：
-    //   1. 用隐藏 MPVolumeView 把手机音量拴回中间值（手机音量从此不动）；
-    //   2. 把电视音量 ±5 发给服务端；
-    //   3. evaluateJavaScript 同步网页滑条。
-    // 退到后台时释放会话，手机音量键恢复控制手机。
-    private var volumeView: MPVolumeView!
-    private var volumeSlider: UISlider?
+    // MARK: - 后台保活（静音音频流）
+    // 原来这里还有「手机音量键 → 电视音量」的接管逻辑：把手机音量强行拴在 50%
+    // 当按键基线、KVO 听按键方向再拴回去 —— 结果就是打开遥控器手机音量被强制
+    // 一半、手动调了又被改回去。已按用户要求整块砍掉（2026-12-14），音量一律
+    // 走遥控页上的音量条。只保留静音音频流占住 .playback 会话，让 App 退后台
+    // 不被系统挂起（灵动岛心跳和遥控会话靠它保命）。
     private var silencePlayer: AVAudioPlayer?
-    private var volKvoStarted = false
-    private var volKvoCtx = 0
-    private var lastPhoneVol: Float = -1
-    private var tvVol = -1                    // 电视当前音量，靠 /api/ime 轮询跟踪
-    private var volSeq = 0
-    private let volBaseline: Float = 0.5      // 手机音量固定拴在这里
-    private var volSyncWork: DispatchWorkItem?
-    private var appActive = true
 
     // MARK: - 灵动岛实时活动
     // 会话真值：网页加载成功 = 遥控活着 → 灵动岛「运行中」；加载失败/断连 → 移除。
@@ -139,19 +127,24 @@ final class RemoteViewController: UIViewController, UITextFieldDelegate {
                        name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
         nc.addObserver(self, selector: #selector(keyboardWillHide(_:)),
                        name: UIResponder.keyboardWillHideNotification, object: nil)
+        // 回前台时兜底：万一开屏那次灵动岛请求被系统吞了（偶发），回前台补挂
+        nc.addObserver(self, selector: #selector(appCameBack),
+                       name: UIApplication.didBecomeActiveNotification, object: nil)
 
+        startKeepAlive()
         load()
         startPolling()
+    }
+
+    @objc private func appCameBack() {
+        guard pageAlive else { return }
+        if #available(iOS 16.2, *) { ActivityManager.shared.start() }
     }
 
     deinit {
         retryTimer?.invalidate()
         pollTimer?.invalidate()
         if #available(iOS 16.2, *) { ActivityManager.shared.end() }
-        if volKvoStarted {
-            AVAudioSession.sharedInstance().removeObserver(
-                self, forKeyPath: "outputVolume", context: &volKvoCtx)
-        }
         // 消息处理器是被 userContentController 强引用的，不解绑会和自己形成循环
         webView?.configuration.userContentController
             .removeScriptMessageHandler(forName: "haptic")
@@ -164,36 +157,14 @@ final class RemoteViewController: UIViewController, UITextFieldDelegate {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        setupVolumeKeys()
+        startKeepAlive()
     }
 
-    // MARK: - 音量键接管
+    // MARK: - 后台保活
 
-    private func setupVolumeKeys() {
-        guard volumeView == nil else { return }
-        // MPVolumeView 不能 isHidden，只把它扔到屏幕外
-        volumeView = MPVolumeView(frame: CGRect(x: -120, y: -120, width: 1, height: 1))
-        view.addSubview(volumeView)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-            self?.volumeSlider = self?.volumeView.subviews.compactMap { $0 as? UISlider }.first
-        }
-        let nc = NotificationCenter.default
-        nc.addObserver(self, selector: #selector(volAppState),
-                       name: UIApplication.didBecomeActiveNotification, object: nil)
-        nc.addObserver(self, selector: #selector(volAppState),
-                       name: UIApplication.willResignActiveNotification, object: nil)
-        volAppState()
-    }
-
-    @objc private func volAppState() {
-        appActive = UIApplication.shared.applicationState == .active
-        // 前后台都占住音频会话 + 静音流：退到后台靠它保活，遥控不中断，
-        // 灵动岛上的「运行中」才一直为真（用户划掉 App 才真正结束会话）。
-        // 音量键接管（KVO）照常只在前台生效，后台按音量键走手机自己的音量。
-        startVolumeCapture()
-    }
-
-    private func startVolumeCapture() {
+    /// 占住 .playback 音频会话 + 静音循环播放：退到后台 App 不被系统挂起，
+    /// 遥控不中断、灵动岛心跳持续。只动我们自己的静音流，不碰手机音量。
+    private func startKeepAlive() {
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, options: [.mixWithOthers])
         try? session.setActive(true)
@@ -203,28 +174,6 @@ final class RemoteViewController: UIViewController, UITextFieldDelegate {
             silencePlayer?.volume = 0.01     // 人耳听不见，但足以占住“正在播放”状态
         }
         if !(silencePlayer?.isPlaying ?? false) { silencePlayer?.play() }
-        if !volKvoStarted {
-            session.addObserver(self, forKeyPath: "outputVolume",
-                                options: [.new], context: &volKvoCtx)
-            volKvoStarted = true
-        }
-        // 手机音量拴在中间：上下都留出按键余地，永远不会卡在边界
-        DispatchQueue.main.async { [weak self] in
-            self?.volumeSlider?.value = self?.volBaseline ?? 0.5
-        }
-        lastPhoneVol = volBaseline
-        refreshTVVolume()
-    }
-
-    private func stopVolumeCapture() {
-        if volKvoStarted {
-            AVAudioSession.sharedInstance().removeObserver(
-                self, forKeyPath: "outputVolume", context: &volKvoCtx)
-            volKvoStarted = false
-        }
-        silencePlayer?.pause()
-        try? AVAudioSession.sharedInstance()
-            .setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     /// 内存里现造一秒静音 WAV，不用往包里塞音频文件
@@ -240,83 +189,6 @@ final class RemoteViewController: UIViewController, UITextFieldDelegate {
         u32(0x61746164); u32(UInt32(samples * 2))
         d.append(contentsOf: [UInt8](repeating: 0, count: samples * 2))
         return try? AVAudioPlayer(data: d)
-    }
-
-    override func observeValue(forKeyPath keyPath: String?, of object: Any?,
-                               change: [NSKeyValueChangeKey: Any]?,
-                               context: UnsafeMutableRawPointer?) {
-        guard context == &volKvoCtx, keyPath == "outputVolume" else {
-            super.observeValue(forKeyPath: keyPath, of: object,
-                               change: change, context: context)
-            return
-        }
-        let newV = (change?[.newKey] as? Float) ?? AVAudioSession.sharedInstance().outputVolume
-        handlePhoneVolumeChange(newV)
-    }
-
-    private func handlePhoneVolumeChange(_ newV: Float) {
-        // 手机音量被我们拴在 0.5：读到 0.5 就是「拴回去」的回声，不是按键。
-        // （以前用 0.5 秒的抑制窗口，长按时按键会被当成回声吞掉 —— 卡顿的真凶）
-        if abs(newV - volBaseline) < 0.001 {
-            lastPhoneVol = volBaseline
-            return
-        }
-        guard appActive else { lastPhoneVol = newV; return }
-        let dir: Int = newV > volBaseline ? 1 : -1
-        lastPhoneVol = volBaseline
-        DispatchQueue.main.async { [weak self] in
-            self?.volumeSlider?.value = self?.volBaseline ?? 0.5     // 手机音量拴回中间值
-        }
-        // 电视音量本地立刻推进，不等网络回执 —— 长按才是连续丝滑的
-        let base = tvVol < 0 ? 50 : tvVol
-        let target = max(0, min(100, base + dir * 2))
-        tvVol = target
-        syncSlider(target)
-        sendTVVolume(target, verify: false)
-        // 松手 450ms 后校准一次真值（管道丢发 / 延迟在这一发补回来）
-        volSyncWork?.cancel()
-        let w = DispatchWorkItem { [weak self] in
-            guard let self = self, self.tvVol >= 0 else { return }
-            self.sendTVVolume(self.tvVol, verify: true)
-        }
-        volSyncWork = w
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: w)
-    }
-
-    private func sendTVVolume(_ v: Int, verify: Bool) {
-        guard let url = URL(string: activeBase + "api/volume") else { return }
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try? JSONSerialization.data(withJSONObject: ["value": v, "verify": verify])
-        req.timeoutInterval = 5
-        volSeq += 1
-        let seq = volSeq
-        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
-            guard let self = self, verify, seq == self.volSeq,
-                  let data = data,
-                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  let vol = obj["vol"] as? Int else { return }
-            DispatchQueue.main.async {
-                self.tvVol = vol
-                self.syncSlider(vol)
-            }
-        }.resume()
-    }
-
-    private func refreshTVVolume() {
-        guard let url = URL(string: activeBase + "api/volume") else { return }
-        URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
-            guard let self = self, let data = data,
-                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  let vol = obj["vol"] as? Int else { return }
-            DispatchQueue.main.async { self.tvVol = vol }
-        }.resume()
-    }
-
-    private func syncSlider(_ v: Int) {
-        webView.evaluateJavaScript("window.__tvVolPaint && __tvVolPaint(\(v))",
-                                   completionHandler: nil)
     }
 
     // MARK: - 界面
@@ -528,21 +400,20 @@ final class RemoteViewController: UIViewController, UITextFieldDelegate {
                 guard error == nil, let data = data,
                       let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                       let shown = obj["shown"] as? Bool else {
-                    // 轮询失败：电视服务可能挂了。连续 8 次（约 5 秒）失败就把
-                    // 灵动岛撤下；恢复后（页面还活着）再挂回去。
+                    // 轮询失败：电视服务可能挂了。后台时 URLSession 偶发抽风，
+                    // 8 次（约 4 秒）太敏感会误撤灵动岛 —— 提高到 40 次（约 22 秒），
+                    // 真挂了 22 秒内撤下，恢复后（页面还活着）再挂回去。
                     self.pollFailStreak += 1
-                    if self.pollFailStreak == 8, #available(iOS 16.2, *) {
+                    if self.pollFailStreak == 40, #available(iOS 16.2, *) {
                         ActivityManager.shared.end()
                     }
                     return
                 }
-                if self.pollFailStreak >= 8 && self.pageAlive,
+                if self.pollFailStreak >= 40 && self.pageAlive,
                    #available(iOS 16.2, *) {
                     ActivityManager.shared.start()      // 服务回来了 → 重新挂上
                 }
                 self.pollFailStreak = 0
-                // 顺带跟踪电视音量：网页滑条或别的入口改了音量，这里 0.55s 内就跟上
-                if let vol = obj["vol"] as? Int { self.tvVol = vol }
                 if shown {
                     self.offStreak = 0
                     self.showBar()

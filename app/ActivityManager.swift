@@ -29,17 +29,24 @@ final class ActivityManager {
     }
 
     /// 启动（或收编已有的）实时活动。幂等：会话已在跑就只刷新内容。
+    ///
+    /// 收编只认 activityState == .active 的活动 —— end() 的移除是异步的，
+    /// 刚被撤下的活动还会短暂留在 activities 列表里，不检查状态就会收编
+    /// 一个正在死掉的活动，灵动岛跟着一起消失（「上滑不出现」的真凶之一）。
     func start() {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
         let content = Self.content("运行中")
-        let existing = Activity<RemoteActivityAttributes>.activities
-        if let main = existing.first {
+        let all = Activity<RemoteActivityAttributes>.activities
+        if let live = all.first(where: { $0.activityState == .active }) {
             let c = content
-            Task { await main.update(c) }
-            for ghost in existing.dropFirst() {
+            Task { await live.update(c) }
+            for ghost in all where ghost.id != live.id {
                 Task { await ghost.end(nil, dismissalPolicy: .immediate) }   // 清掉多余残留
             }
         } else {
+            for ghost in all {
+                Task { await ghost.end(nil, dismissalPolicy: .immediate) }
+            }
             _ = try? Activity.request(attributes: RemoteActivityAttributes(),
                                       content: content,
                                       pushType: nil)
