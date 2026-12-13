@@ -22,8 +22,8 @@ final class ActivityManager {
     private var heartbeatTimer: Timer?
     private(set) var isActive = false
 
-    private static func content(_ subtitle: String) -> Activity<RemoteActivityAttributes>.Content {
-        Activity<RemoteActivityAttributes>.Content(
+    private static func content(_ subtitle: String) -> ActivityContent<RemoteActivityAttributes.ContentState> {
+        ActivityContent(
             state: RemoteActivityAttributes.ContentState(subtitle: subtitle),
             staleDate: Date().addingTimeInterval(90))
     }
@@ -31,15 +31,17 @@ final class ActivityManager {
     /// 启动（或收编已有的）实时活动。幂等：会话已在跑就只刷新内容。
     func start() {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
+        let content = Self.content("运行中")
         let existing = Activity<RemoteActivityAttributes>.activities
         if let main = existing.first {
-            main.update(Self.content("运行中"))
+            let c = content
+            Task { await main.update(c) }
             for ghost in existing.dropFirst() {
-                ghost.end(nil, dismissalPolicy: .immediate)     // 清掉多余残留
+                Task { await ghost.end(nil, dismissalPolicy: .immediate) }   // 清掉多余残留
             }
         } else {
             _ = try? Activity.request(attributes: RemoteActivityAttributes(),
-                                      content: Self.content("运行中"),
+                                      content: content,
                                       pushType: nil)
         }
         isActive = true
@@ -52,8 +54,9 @@ final class ActivityManager {
         isActive = false
         heartbeatTimer?.invalidate()
         heartbeatTimer = nil
+        let c = Self.content("已断开")
         for a in Activity<RemoteActivityAttributes>.activities {
-            a.end(Self.content("已断开"), dismissalPolicy: .immediate)
+            Task { await a.end(c, dismissalPolicy: .immediate) }
         }
     }
 
@@ -61,7 +64,9 @@ final class ActivityManager {
     func heartbeat() {
         guard isActive else { return }
         let content = Self.content("运行中")
-        for a in Activity<RemoteActivityAttributes>.activities { a.update(content) }
+        for a in Activity<RemoteActivityAttributes>.activities {
+            Task { await a.update(content) }
+        }
     }
 
     private func startHeartbeat() {
