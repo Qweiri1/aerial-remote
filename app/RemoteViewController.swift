@@ -54,6 +54,11 @@ final class RemoteViewController: UIViewController, UITextFieldDelegate {
     private var volSyncWork: DispatchWorkItem?
     private var appActive = true
 
+    // MARK: - 灵动岛实时活动
+    // 会话真值：网页加载成功 = 遥控活着 → 灵动岛「运行中」；加载失败/断连 → 移除。
+    private var pageAlive = false
+    private var pollFailStreak = 0      // 连续轮询失败次数；电视服务断了就把灵动岛撤下
+
     // MARK: - 空中鼠标
     // 姿态 → 光标位移放在原生（WKWebView 的 deviceorientation 不可靠），见 AirMouse.swift
     private let airMouse = AirMouse()
@@ -142,6 +147,7 @@ final class RemoteViewController: UIViewController, UITextFieldDelegate {
     deinit {
         retryTimer?.invalidate()
         pollTimer?.invalidate()
+        if #available(iOS 16.2, *) { ActivityManager.shared.end() }
         if volKvoStarted {
             AVAudioSession.sharedInstance().removeObserver(
                 self, forKeyPath: "outputVolume", context: &volKvoCtx)
@@ -181,7 +187,10 @@ final class RemoteViewController: UIViewController, UITextFieldDelegate {
 
     @objc private func volAppState() {
         appActive = UIApplication.shared.applicationState == .active
-        if appActive { startVolumeCapture() } else { stopVolumeCapture() }
+        // 前后台都占住音频会话 + 静音流：退到后台靠它保活，遥控不中断，
+        // 灵动岛上的「运行中」才一直为真（用户划掉 App 才真正结束会话）。
+        // 音量键接管（KVO）照常只在前台生效，后台按音量键走手机自己的音量。
+        startVolumeCapture()
     }
 
     private func startVolumeCapture() {
@@ -513,11 +522,25 @@ final class RemoteViewController: UIViewController, UITextFieldDelegate {
         var req = URLRequest(url: url)
         req.timeoutInterval = 4
         req.cachePolicy = .reloadIgnoringLocalCacheData
-        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
-            guard let self = self, let data = data,
-                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  let shown = obj["shown"] as? Bool else { return }
+        URLSession.shared.dataTask(with: req) { [weak self] data, _, error in
+            guard let self = self else { return }
             DispatchQueue.main.async {
+                guard error == nil, let data = data,
+                      let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                      let shown = obj["shown"] as? Bool else {
+                    // 轮询失败：电视服务可能挂了。连续 8 次（约 5 秒）失败就把
+                    // 灵动岛撤下；恢复后（页面还活着）再挂回去。
+                    self.pollFailStreak += 1
+                    if self.pollFailStreak == 8, #available(iOS 16.2, *) {
+                        ActivityManager.shared.end()
+                    }
+                    return
+                }
+                if self.pollFailStreak >= 8 && self.pageAlive,
+                   #available(iOS 16.2, *) {
+                    ActivityManager.shared.start()      // 服务回来了 → 重新挂上
+                }
+                self.pollFailStreak = 0
                 // 顺带跟踪电视音量：网页滑条或别的入口改了音量，这里 0.55s 内就跟上
                 if let vol = obj["vol"] as? Int { self.tvVol = vol }
                 if shown {
@@ -615,16 +638,24 @@ extension RemoteViewController: WKNavigationDelegate {
         prepareHaptics()
         // 这一跳真的打开了 → 记进历史最前，下次启动优先试它（校园网挡 mDNS 时 IP 直连就靠这个）
         rememberGood(activeBase)
+        // 遥控会话就绪 → 灵动岛挂上「运行中」（回主屏幕/锁屏一直显示）
+        pageAlive = true
+        pollFailStreak = 0
+        if #available(iOS 16.2, *) { ActivityManager.shared.start() }
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         rotateCandidate()
+        pageAlive = false
+        if #available(iOS 16.2, *) { ActivityManager.shared.end() }
         showError("连不上 \(activeBase)\n正在轮换历史地址，每 4 秒换一个试，电脑那边弄好后不用动手机。\n候选：\(candidates.joined(separator: "  "))")
         scheduleRetry()
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         rotateCandidate()
+        pageAlive = false
+        if #available(iOS 16.2, *) { ActivityManager.shared.end() }
         showError("页面加载失败：\(error.localizedDescription)\n正在轮换历史地址，每 4 秒换一个试。")
         scheduleRetry()
     }

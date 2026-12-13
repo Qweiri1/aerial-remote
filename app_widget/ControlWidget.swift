@@ -173,5 +173,6 @@ struct AerialRemoteWidgets: WidgetBundle {
     var body: some Widget {
         PowerOnWidget()
         AerialRemoteControl()
+        RemoteLiveActivity()
     }
 }
